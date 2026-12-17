@@ -876,13 +876,15 @@ BarWidget {
         // A gap sets visiting workspaces apart from the monitor's own.
         readonly property bool firstGuest: index > 0 && root.isGuest(modelData)
           && !root.isGuest(root.workspaceIds()[index - 1])
-        readonly property real leadPad: (index === 0 ? 0 : root.cellLeadPad)
+        readonly property real leadPad: root.vertical ? 0 : (index === 0 ? 0 : root.cellLeadPad)
           + (firstGuest ? Style.space(6) : 0)
-        readonly property real trailPad: index === root.workspaceIds().length - 1
+        readonly property real trailPad: root.vertical || index === root.workspaceIds().length - 1
           ? 0 : root.cellTrailPad
+        // On a side bar the cells stack, so the guest gap goes above instead.
+        readonly property real topPad: root.vertical && firstGuest ? Style.space(6) : 0
 
         implicitWidth: row.implicitWidth + leadPad + trailPad
-        implicitHeight: row.implicitHeight
+        implicitHeight: row.implicitHeight + topPad
 
         Rectangle {
           // Sized to the maximized outline's box (which keeps its geometry while
@@ -890,11 +892,14 @@ BarWidget {
           readonly property real normalLeft: row.x + Style.space(2)
           readonly property real outlineLeft: row.x + numberButton.x + maximizedOutline.x
           readonly property real badgeRight: row.x + row.implicitWidth - Style.space(2)
-          anchors.verticalCenter: row.verticalCenter
-          x: Math.min(normalLeft, outlineLeft)
+          anchors.verticalCenter: root.vertical ? undefined : row.verticalCenter
+          // On a side bar the badge wraps the number and the icons under it.
+          x: root.vertical ? Style.space(3) : Math.min(normalLeft, outlineLeft)
+          y: root.vertical ? row.y : 0
           // Grow the right edge by the same amount the left edge reached out.
-          width: badgeRight + (normalLeft - x) - x
-          height: Math.max(maximizedOutline.height, Math.min(parent.height, cell.iconSize + Style.space(4)))
+          width: root.vertical ? cell.width - Style.space(6) : badgeRight + (normalLeft - x) - x
+          height: root.vertical ? row.height
+            : Math.max(maximizedOutline.height, Math.min(parent.height, cell.iconSize + Style.space(4)))
           // Match the window corners (Hyprland decoration:rounding), capped so a
           // short badge doesn't collapse into a pill.
           radius: Math.min(Style.cornerRadius, height / 2)
@@ -925,18 +930,24 @@ BarWidget {
           onPressed: function(button) { root.focusWorkspace(cell.modelData) }
         }
 
-        RowLayout {
+        // Number, icons and end spacer in a row, or on a side bar stacked in a
+        // column with the icons under the number.
+        GridLayout {
           id: row
           anchors.fill: parent
           anchors.leftMargin: cell.leadPad
           anchors.rightMargin: cell.trailPad
-          spacing: 0
+          anchors.topMargin: cell.topPad
+          columns: root.vertical ? 1 : 3
+          columnSpacing: 0
+          rowSpacing: 0
 
           WidgetButton {
             id: numberButton
-            Layout.alignment: Qt.AlignVCenter
+            Layout.alignment: root.vertical ? Qt.AlignHCenter : Qt.AlignVCenter
             // The maximized outline spills past the button, so push the icons clear of it.
-            Layout.rightMargin: cell.maximized && icons.visible ? Style.space(4) : 0
+            Layout.rightMargin: !root.vertical && cell.maximized && icons.visible ? Style.space(4) : 0
+            Layout.bottomMargin: root.vertical && cell.maximized && icons.visible ? Style.space(2) : 0
             bar: root.bar
             text: {
               var slot = (cell.modelData - 1) % root.workspacesPerMonitor + 1
@@ -970,11 +981,12 @@ BarWidget {
             }
           }
 
-          Row {
+          Grid {
             id: icons
-            Layout.alignment: Qt.AlignVCenter
+            Layout.alignment: root.vertical ? Qt.AlignHCenter : Qt.AlignVCenter
+            columns: root.vertical ? 1 : Math.max(1, cell.toplevels.length)
             spacing: Style.space(2)
-            visible: !root.vertical && cell.toplevels.length > 0
+            visible: cell.toplevels.length > 0
 
             Repeater {
               model: cell.toplevels
@@ -1062,11 +1074,12 @@ BarWidget {
                 // Dim the windows hidden behind another tab in their group, so the
                 // bright icon is the one on screen, and minimized ones.
                 dimmed: minimized || root.behindGroupTab(modelData)
-                fixedWidth: cell.iconSize
+                fixedWidth: root.vertical ? root.barSize : cell.iconSize
                 // Full bar height, so the button sits flush with the bar's edges
                 // and the image below can centre itself on the bar, not on
-                // wherever the row layout rounded a shorter box to.
-                fixedHeight: root.barSize
+                // wherever the row layout rounded a shorter box to. On a side
+                // bar that's the full bar width instead, one icon tall.
+                fixedHeight: root.vertical ? cell.iconSize : root.barSize
                 // The bar hands a click to the last-registered button under the
                 // pointer, and the full-cell button sits under every icon. Buttons
                 // register on creation and again whenever the bar changes, in no
@@ -1130,8 +1143,17 @@ BarWidget {
                     icon.x; icons.x; row.x; cell.x; grid.x; root.x
                     return icon.mapToItem(null, 0, 0).x
                   }
-                  x: Math.round((originX + cell.iconSize / 2) * dpr - (icon.bounds.x0 + icon.bounds.x1) * sidePx / 2) / dpr - originX
-                  y: (Math.floor((barPx - artHeightPx) / 2) - artTopPx) / dpr
+                  // On a side bar the icons stack, so they land between screen
+                  // pixels going down too: snap that edge the same way.
+                  readonly property real originY: {
+                    if (!root.vertical) return 0
+                    icon.y; icons.y; row.y; cell.y; grid.y; root.y
+                    return icon.mapToItem(null, 0, 0).y
+                  }
+                  x: Math.round((originX + icon.width / 2) * dpr - (icon.bounds.x0 + icon.bounds.x1) * sidePx / 2) / dpr - originX
+                  y: root.vertical
+                    ? Math.round((originY + icon.height / 2) * dpr - (icon.bounds.y0 + icon.bounds.y1) * sidePx / 2) / dpr - originY
+                    : (Math.floor((barPx - artHeightPx) / 2) - artTopPx) / dpr
                   width: sidePx / dpr
                   height: sidePx / dpr
                   sourceSize.width: sidePx
@@ -1230,10 +1252,12 @@ BarWidget {
           // Mirrors the empty space WidgetButton's centered label leaves inside
           // its fixed-width box, so the badge gets the same breathing room after
           // the rightmost icon as it does before the workspace number.
+          // On a side bar it's a strip under the last icon instead.
           Item {
             Layout.alignment: Qt.AlignVCenter
             visible: icons.visible
-            width: icons.visible ? Math.max(0, (numberButton.width - numberButton.labelWidth) / 2) : 0
+            width: icons.visible && !root.vertical ? Math.max(0, (numberButton.width - numberButton.labelWidth) / 2) : 0
+            height: icons.visible && root.vertical ? Style.space(4) : 0
           }
         }
       }
