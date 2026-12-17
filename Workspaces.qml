@@ -123,6 +123,18 @@ BarWidget {
       ids.push(id)
     }
 
+    // Minimizing a workspace's last window empties it, and Hyprland drops an
+    // empty workspace, but its cell stays to hold the minimized window's icon.
+    var toplevels = Hyprland.toplevels.values
+    for (var t = 0; t < toplevels.length; t++) {
+      if (!root.isMinimized(toplevels[t])) continue
+      var from = root.minimizedOrigin(toplevels[t])
+      if (from < root.rangeMin || from >= root.rangeMin + root.workspacesPerMonitor || ids.indexOf(from) !== -1) continue
+      var open = root.workspaceById(from)
+      if (root.sharedMode && open && !root.onThisMonitor(open)) continue
+      ids.push(from)
+    }
+
     ids.sort(function(left, right) { return left - right })
 
     // After the monitor's own come workspaces from other blocks that are on
@@ -195,6 +207,91 @@ BarWidget {
     root.bar.run('if [ "$(' + layout + ')" = scrolling ]; then ' + focusWindow + "; else " + root.focusWorkspaceCommand(id) + "; fi")
   }
 
+  // Windows minimized to the dock (omarchy-hyprland-window-minimize) wait on
+  // special:minimized, tagged with the workspace they left. They keep a dimmed
+  // icon on that workspace, and clicking it brings the window back there.
+  readonly property string minimizedWorkspace: "special:minimized"
+
+  function minimizedFromTag(client) {
+    var tags = client.tags || []
+    for (var i = 0; i < tags.length; i++) {
+      var match = /^omarchy-minimized-from-(\d+)\*?$/.exec(String(tags[i]))
+      if (match) return parseInt(match[1], 10)
+    }
+    return 0
+  }
+
+  // Whether a window is minimized comes from Quickshell's own toplevel, which
+  // moves the moment Hyprland moves the window: the clients snapshot lands a
+  // beat later, and going by it left the icon gone in between, so it flashed
+  // out and back in.
+  function isMinimized(toplevel) {
+    return !!toplevel && !!toplevel.workspace && toplevel.workspace.name === root.minimizedWorkspace
+  }
+
+  // The workspace a minimized window left: its tag, or until the snapshot that
+  // carries the tag arrives, the workspace the last snapshot still has it on.
+  function minimizedOrigin(toplevel) {
+    var address = String(toplevel.address || "").toLowerCase()
+    var from = root.minimizedFrom[address]
+    if (from) return from
+    var client = root.clients[address]
+    return client && client.workspace && client.workspace.id > 0 ? client.workspace.id : 0
+  }
+
+  function minimizedToplevels(id) {
+    var list = []
+    var values = Hyprland.toplevels.values
+    for (var i = 0; i < values.length; i++) {
+      if (root.isMinimized(values[i]) && root.minimizedOrigin(values[i]) === id) list.push(values[i])
+    }
+    return list
+  }
+
+  // The same steps the dock takes, plus dropping the tag the minimize left, so
+  // the window lands back on its own workspace, focused, without the pointer
+  // warping off the bar.
+  function restoreWindow(toplevel, id) {
+    if (!root.bar || !toplevel || !toplevel.address) return
+    var target = 'window = "address:0x' + String(toplevel.address).toLowerCase() + '"'
+    // A workspace that closed when it emptied reopens on this bar's monitor.
+    var focusMonitor = !root.workspaceById(id) && root.monitor
+      ? ' hl.dispatch(hl.dsp.focus({ monitor = "' + root.monitor.name + '" }))'
+      : ""
+    var lua = 'local warps = hl.get_config("cursor.no_warps")'
+      + ' hl.config({ cursor = { no_warps = true } })'
+      + focusMonitor
+      + ' hl.dispatch(hl.dsp.window.tag({ tag = "-omarchy-minimized-from-' + Number(id) + '", ' + target + ' }))'
+      + ' hl.dispatch(hl.dsp.window.move({ workspace = "' + Number(id) + '", follow = false, ' + target + ' }))'
+      + ' hl.dispatch(hl.dsp.focus({ ' + target + ' }))'
+      + ' hl.config({ cursor = { no_warps = warps } })'
+    root.bar.run("hyprctl eval " + Util.shellQuote(lua))
+  }
+
+  // What omarchy-hyprland-window-minimize does, except that it only refocuses
+  // the window's workspace when the window had focus: minimizing one on another
+  // workspace from here shouldn't switch to that workspace.
+  function minimizeWindow(toplevel, id) {
+    root.close()
+    if (!root.bar || !toplevel || !toplevel.address || !(id > 0)) return
+    var address = "0x" + String(toplevel.address).toLowerCase()
+    var target = 'window = "address:' + address + '"'
+    var lua = 'local active = hl.get_active_window()'
+      + ' local focused = active and string.lower(active.address) == "' + address + '"'
+      + ' for _, w in ipairs(hl.get_windows()) do'
+      + '   if string.lower(w.address) == "' + address + '" then'
+      + '     for _, tag in ipairs(w.tags or {}) do'
+      + '       local name = tag:gsub("%*$", "")'
+      + '       if name:match("^omarchy%-minimized%-from%-%d+$") then hl.dispatch(hl.dsp.window.tag({ tag = "-" .. name, ' + target + ' })) end'
+      + '     end'
+      + '   end'
+      + ' end'
+      + ' hl.dispatch(hl.dsp.window.tag({ tag = "+omarchy-minimized-from-' + Number(id) + '", ' + target + ' }))'
+      + ' hl.dispatch(hl.dsp.window.move({ workspace = "' + root.minimizedWorkspace + '", follow = false, ' + target + ' }))'
+      + ' if focused then hl.dispatch(hl.dsp.focus({ workspace = "' + Number(id) + '" })) end'
+    root.bar.run("hyprctl eval " + Util.shellQuote(lua))
+  }
+
   // Right-clicking an icon opens a small menu for the window it stands for.
   // PopupCard hands itself to the bar's popout coordinator with this widget as
   // owner, which calls close() when another popup takes over.
@@ -205,12 +302,16 @@ BarWidget {
   // The launcher entry behind the icon, for "New window". An agent's entry is a
   // guess from its terminal, so it gets none rather than the wrong app.
   property var menuEntry: null
+  // The workspace whose cell the icon sits in: a minimized window's origin.
+  property int menuWorkspaceId: 0
+  readonly property bool menuWindowMinimized: root.isMinimized(root.menuToplevel)
 
   function close() { root.windowMenuOpen = false }
 
-  function openWindowMenu(toplevel, anchor) {
+  function openWindowMenu(toplevel, anchor, workspaceId) {
     if (root.bar) root.bar.hideTooltip(anchor)
     root.menuToplevel = toplevel
+    root.menuWorkspaceId = workspaceId || 0
     root.menuEntry = (anchor && !anchor.isAgentWindow && anchor.desktopEntry) || null
     root.menuAnchor = anchor
     root.windowMenuOpen = true
@@ -247,6 +348,8 @@ BarWidget {
   // position each window had while tiled and order by that instead. Rebuilt
   // from each snapshot, so closed windows drop out.
   property var tiledPositions: ({})
+  // Address -> the workspace id a minimized window was minimized from.
+  property var minimizedFrom: ({})
   property bool clientsLoaded: false
   property string clientsSignature: ""
   property bool clientsRefetch: false
@@ -270,6 +373,7 @@ BarWidget {
 
     var map = {}
     var positions = {}
+    var minimized = {}
     var signature = []
     for (var i = 0; i < list.length; i++) {
       var client = list[i]
@@ -279,9 +383,14 @@ BarWidget {
       map[address] = client
       var at = (client.at && client.at.length === 2) ? client.at : [0, 0]
       var remembered = root.tiledPositions[address]
-      positions[address] = (client.fullscreen > 0 && remembered) ? remembered : at
-      signature.push([address, client.pid, client.class, positions[address], client.workspace ? client.workspace.id : "", client.fullscreen,
-        (client.grouped || []).join(","), client.visible].join(":"))
+      // A minimized window is laid out again on the hidden workspace, so it
+      // keeps the spot it had on its own workspace, and its icon its place.
+      var parked = !!client.workspace && client.workspace.name === root.minimizedWorkspace
+      positions[address] = ((client.fullscreen > 0 || parked) && remembered) ? remembered : at
+      var from = parked ? root.minimizedFromTag(client) : 0
+      if (from > 0) minimized[address] = from
+      signature.push([address, client.pid, client.class, positions[address], client.workspace ? (client.workspace.id || client.workspace.name) : "", client.fullscreen,
+        (client.grouped || []).join(","), client.visible, from].join(":"))
     }
     root.tiledPositions = positions
     // The window the menu was opened for has gone, taking its icon with it.
@@ -294,6 +403,7 @@ BarWidget {
     if (joined === root.clientsSignature) return
     root.clientsSignature = joined
     root.clients = map
+    root.minimizedFrom = minimized
   }
 
   function clientFor(toplevel) {
@@ -751,8 +861,10 @@ BarWidget {
         required property int index
 
         readonly property var workspace: root.workspaceById(modelData)
-        readonly property var toplevels: workspace !== null ? root.orderedToplevels(workspace.toplevels.values) : []
-        readonly property bool occupied: toplevels.length > 0
+        readonly property var liveToplevels: workspace !== null ? root.orderedToplevels(workspace.toplevels.values) : []
+        // Minimized windows sort in among the rest by the spot they left.
+        readonly property var toplevels: root.orderedToplevels(liveToplevels.concat(root.minimizedToplevels(modelData)))
+        readonly property bool occupied: liveToplevels.length > 0
         readonly property bool maximized: root.workspaceMaximized(modelData)
         readonly property bool focused: root.monitor && root.monitor.activeWorkspace
           ? root.monitor.activeWorkspace.id === modelData
@@ -945,10 +1057,11 @@ BarWidget {
                 // image is that content, so gate on the image having loaded -
                 // this keeps the old `visible: status === Image.Ready` behaviour.
                 hasVisualContent: image.status === Image.Ready
-                tooltipText: windowTitle
+                readonly property bool minimized: root.isMinimized(modelData)
+                tooltipText: minimized ? (windowTitle !== "" ? windowTitle + " (minimized)" : "Minimized") : windowTitle
                 // Dim the windows hidden behind another tab in their group, so the
-                // bright icon is the one on screen.
-                dimmed: root.behindGroupTab(modelData)
+                // bright icon is the one on screen, and minimized ones.
+                dimmed: minimized || root.behindGroupTab(modelData)
                 fixedWidth: cell.iconSize
                 // Full bar height, so the button sits flush with the bar's edges
                 // and the image below can centre itself on the bar, not on
@@ -965,7 +1078,8 @@ BarWidget {
                   function onBarChanged() { Qt.callLater(icon.syncClickRegistration) }
                 }
                 onPressed: function(button) {
-                  if (button === Qt.RightButton) return root.openWindowMenu(icon.modelData, icon)
+                  if (button === Qt.RightButton) return root.openWindowMenu(icon.modelData, icon, cell.modelData)
+                  if (icon.minimized) return root.restoreWindow(icon.modelData, cell.modelData)
                   if (cell.maximized || root.inGroup(icon.modelData)) root.focusWindow(icon.modelData)
                   else root.revealWindow(icon.modelData, cell.modelData)
                 }
@@ -1190,6 +1304,45 @@ BarWidget {
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
           onClicked: root.launchEntry(root.menuEntry)
+        }
+      }
+
+      Item {
+        width: parent.width
+        implicitHeight: Style.space(30)
+
+        Rectangle {
+          anchors.fill: parent
+          radius: Math.max(2, Style.cornerRadius)
+          color: minimizeMouse.containsMouse ? Style.hoverFillFor(windowMenu.tint, windowMenu.tint) : "transparent"
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          anchors.verticalCenter: parent.verticalCenter
+          anchors.left: parent.left
+          anchors.leftMargin: Style.space(10)
+          anchors.right: parent.right
+          anchors.rightMargin: Style.space(10)
+          text: root.menuWindowMinimized ? "Restore" : "Minimize"
+          color: windowMenu.tint
+          font.family: windowMenu.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        MouseArea {
+          id: minimizeMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: {
+            if (root.menuWindowMinimized) {
+              root.close()
+              root.restoreWindow(root.menuToplevel, root.menuWorkspaceId)
+            } else {
+              root.minimizeWindow(root.menuToplevel, root.menuWorkspaceId)
+            }
+          }
         }
       }
 
