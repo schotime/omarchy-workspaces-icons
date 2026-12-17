@@ -56,10 +56,49 @@ BarWidget {
     }
     return null
   }
-  readonly property int rangeMin: {
-    if (sharedMode) return 1
+  // Connector -> block, from the file Omarchy's monitor-workspaces.lua keeps
+  // them in, the same one the stock workspaces widget reads. Guessing the block
+  // from the workspace a monitor shows goes wrong whenever that workspace is
+  // visiting from another block, or Quickshell's activeWorkspace is stale.
+  property var blocks: ({})
+
+  function readBlocks(text) {
+    var next = {}
+    var lines = String(text || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      var fields = lines[i].split("\t")
+      if (fields.length >= 3 && fields[1] !== "") next[fields[1]] = parseInt(fields[0], 10)
+    }
+    root.blocks = next
+  }
+
+  FileView {
+    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/monitor-workspaces"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.readBlocks(text())
+    onLoadFailed: root.readBlocks("")
+  }
+
+  function blockOf(id) {
+    return Math.floor((id - 1) / workspacesPerMonitor)
+  }
+
+  // Until Hyprland has written the file, the workspace a monitor shows is in
+  // its own block.
+  readonly property int block: {
+    if (sharedMode) return 0
+    var known = root.blocks[root.screenName]
+    if (known !== undefined) return known
     var active = monitor && monitor.activeWorkspace ? monitor.activeWorkspace.id : 1
-    return Math.floor((Math.max(active, 1) - 1) / workspacesPerMonitor) * workspacesPerMonitor + 1
+    return blockOf(Math.max(active, 1))
+  }
+  readonly property int rangeMin: block * workspacesPerMonitor + 1
+
+  // A workspace from another block that sits on this monitor.
+  function isGuest(id) {
+    return !root.sharedMode && root.blockOf(id) !== root.block
   }
 
   // Until the bar's monitor resolves, treat every workspace as this bar's.
@@ -85,7 +124,19 @@ BarWidget {
     }
 
     ids.sort(function(left, right) { return left - right })
-    return ids
+
+    // After the monitor's own come workspaces from other blocks that are on
+    // this monitor, as the stock widget lists them.
+    var guests = []
+    if (!root.sharedMode && root.monitor) {
+      for (var j = 0; j < values.length; j++) {
+        var guest = values[j]
+        if (guest.id > 0 && root.isGuest(guest.id) && guest.monitor && guest.monitor.name === root.monitor.name)
+          guests.push(guest.id)
+      }
+      guests.sort(function(left, right) { return left - right })
+    }
+    return ids.concat(guests)
   }
 
   function focusWorkspaceCommand(id) {
@@ -710,7 +761,11 @@ BarWidget {
         // taller bar makes the icons bigger and easier to hit, not just the
         // gaps around them. 0.58 is what a stock 26px bar used to get.
         readonly property real iconSize: Math.round(root.barSize * root.iconScale)
-        readonly property real leadPad: index === 0 ? 0 : root.cellLeadPad
+        // A gap sets visiting workspaces apart from the monitor's own.
+        readonly property bool firstGuest: index > 0 && root.isGuest(modelData)
+          && !root.isGuest(root.workspaceIds()[index - 1])
+        readonly property real leadPad: (index === 0 ? 0 : root.cellLeadPad)
+          + (firstGuest ? Style.space(6) : 0)
         readonly property real trailPad: index === root.workspaceIds().length - 1
           ? 0 : root.cellTrailPad
 
@@ -772,7 +827,7 @@ BarWidget {
             Layout.rightMargin: cell.maximized && icons.visible ? Style.space(4) : 0
             bar: root.bar
             text: {
-              var slot = cell.modelData - root.rangeMin + 1
+              var slot = (cell.modelData - 1) % root.workspacesPerMonitor + 1
               return slot === 10 ? "0" : String(slot)
             }
             foreground: root.bar ? root.bar.barForeground : Color.foreground
